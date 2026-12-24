@@ -573,17 +573,25 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
             logger.exception("[telnyx_sms] unhandled error in handle_message for %s", event.message_id)
             self._delete_media(event.media_urls)
 
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """Overridden so Hermes also runs both hooks for messages queued mid-turn."""
+
     async def on_processing_complete(self, event: MessageEvent, outcome) -> None:
         """Delete this turn's downloaded media once the agent is done with it."""
         self._delete_media(getattr(event, "media_urls", None))
         await super().on_processing_complete(event, outcome)
 
     def _delete_media(self, paths: Optional[Iterable[str]]) -> None:
-        """Remove files this adapter downloaded. Other paths are left alone."""
+        """Remove this adapter's downloads that *paths* refer to.
+
+        For a queued message Hermes passes its own retained copy, which keeps the
+        file name, so match on the name and only ever delete from our directory.
+        """
         for path in paths or []:
-            if self._media_dir and os.path.dirname(path) == self._media_dir:
+            name = os.path.basename(path)
+            if self._media_dir and name not in ("", ".", ".."):
                 try:
-                    os.unlink(path)
+                    os.unlink(os.path.join(self._media_dir, name))
                 except FileNotFoundError:
                     pass
 

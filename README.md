@@ -116,7 +116,7 @@ No core Hermes code changes are required. Hermes' platform registry handles:
 | Optional profile | `TELNYX_MESSAGING_PROFILE_ID` |
 | Message limit | 1600 chars per chunk |
 | MMS outbound | Public `media_urls` only (no local file upload) |
-| MMS inbound | Downloaded from Telnyx media hosts over https (5 MB / file limit), deleted after the turn |
+| MMS inbound | Downloaded from Telnyx media hosts over https (5 MB / file limit). The plugin deletes its downloads after the turn; Hermes may keep its own copy |
 
 ## Environment variables
 

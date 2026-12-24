@@ -10,6 +10,7 @@ from aiohttp.test_utils import make_mocked_request
 
 from agent import secret_scope
 from gateway.config import PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter
 
 import adapter
 
@@ -180,6 +181,22 @@ async def test_media_is_deleted_after_the_turn(monkeypatch):
         await asyncio.sleep(0.02)
     assert seen['existed'] is True
     assert not os.path.exists(seen['paths'][0])
+
+
+@pytest.mark.asyncio
+async def test_queued_message_media_is_deleted(monkeypatch, tmp_path):
+    """A message queued mid-turn reaches the hooks with Hermes' retained copy."""
+    sms = make_adapter(monkeypatch)
+    fake_media(monkeypatch, FakeMedia())
+    [downloaded] = await sms._download_inbound_media([TELNYX_URL])
+    retained = tmp_path / os.path.basename(downloaded)
+    retained.write_bytes(b'copy')
+    event = SimpleNamespace(media_urls=[str(retained)], message_id='m2')
+    await sms.on_processing_complete(event, None)
+    assert not os.path.exists(downloaded)
+    assert retained.exists()
+    # Hermes runs the hooks for queued messages only when this one is overridden.
+    assert type(sms).on_processing_start is not BasePlatformAdapter.on_processing_start
 
 
 def test_secrets_come_from_the_profile_scope(monkeypatch):
