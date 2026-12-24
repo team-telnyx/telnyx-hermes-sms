@@ -18,6 +18,10 @@ requires_env:
     description: "Telnyx-owned E.164 number used as the outbound SMS sender"
     prompt: "SMS from number"
     password: false
+  - name: TELNYX_PUBLIC_KEY
+    description: "Telnyx account public key for Ed25519 webhook signature verification"
+    prompt: "Telnyx public key"
+    password: true
 optional_env:
   - name: TELNYX_MESSAGING_PROFILE_ID
     description: "Optional Telnyx Messaging Profile ID to attach on outbound sends"
@@ -39,13 +43,13 @@ optional_env:
     description: "Webhook path (default: /webhooks/telnyx/sms)"
     prompt: "Webhook path"
     password: false
-  - name: TELNYX_PUBLIC_KEY
-    description: "Telnyx account public key for Ed25519 webhook signature verification"
-    prompt: "Telnyx public key"
-    password: true
-  - name: TELNYX_SMS_REQUIRE_SIGNATURE
-    description: "Require valid Telnyx webhook signatures (recommended in production)"
-    prompt: "Require webhook signature? (true/false)"
+  - name: TELNYX_SMS_INSECURE_NO_SIGNATURE
+    description: "Local development only: accept unsigned webhooks when no public key is set"
+    prompt: "Accept unsigned webhooks? (true/false)"
+    password: false
+  - name: TELNYX_SMS_MEDIA_HOSTS
+    description: "Extra hostnames to accept inbound MMS media from, comma-separated"
+    prompt: "Extra media hosts"
     password: false
   - name: TELNYX_SMS_SIGNATURE_TOLERANCE
     description: "Webhook signature timestamp tolerance in seconds (default: 300; 0 disables freshness check)"

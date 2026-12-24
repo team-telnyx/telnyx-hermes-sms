@@ -852,12 +852,10 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "pynacl" },
 ]
 
 [package.optional-dependencies]
-signature = [
-    { name = "pynacl" },
-]
 test = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -866,13 +864,13 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9" },
-    { name = "pynacl", marker = "extra == 'signature'", specifier = ">=1.5" },
+    { name = "aiohttp", specifier = ">=3.9,<4" },
+    { name = "pynacl", specifier = ">=1.5,<2" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.23" },
     { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6" },
 ]
-provides-extras = ["signature", "test"]
+provides-extras = ["test"]
 
 [[package]]
 name = "tomli"

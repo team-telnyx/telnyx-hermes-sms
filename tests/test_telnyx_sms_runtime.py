@@ -38,6 +38,9 @@ class FakeSession:
 def make_adapter(monkeypatch):
     monkeypatch.setenv('TELNYX_API_KEY', 'KEY_test')
     monkeypatch.setenv('TELNYX_SMS_FROM_NUMBER', '+15550000001')
+    monkeypatch.delenv('TELNYX_PUBLIC_KEY', raising=False)
+    # Unsigned requests in these tests use the development escape.
+    monkeypatch.setenv('TELNYX_SMS_INSECURE_NO_SIGNATURE', 'true')
     # Platform is pre-registered by conftest._ensure_telnyx_sms_registered().
     cfg = PlatformConfig(enabled=True, extra={})
     return adapter.TelnyxSmsAdapter(cfg)
@@ -154,9 +157,9 @@ def test_validate_config_accepts_env_without_extra(monkeypatch):
     assert adapter.validate_config(PlatformConfig(enabled=True, extra={})) is True
 
 
-def test_signature_required_without_public_key_is_invalid(monkeypatch):
+def test_signature_without_public_key_is_invalid(monkeypatch):
     sms = make_adapter(monkeypatch)
-    sms._require_signature = True
+    sms._insecure_no_signature = False
     sms._public_key = ''
     assert sms._validate_telnyx_signature(b'{}', {}) is False
 
@@ -179,7 +182,7 @@ def test_signature_verification_with_base64_keypair(monkeypatch):
 
     sms = make_adapter(monkeypatch)
     sms._public_key = public_key_b64
-    sms._require_signature = True
+    sms._insecure_no_signature = False
 
     result = sms._validate_telnyx_signature(body, {
         'Telnyx-Signature-Ed25519': signature_b64,
@@ -230,7 +233,7 @@ def test_signature_rejects_wrong_key(monkeypatch):
 
     sms = make_adapter(monkeypatch)
     sms._public_key = public_key_b64
-    sms._require_signature = True
+    sms._insecure_no_signature = False
 
     result = sms._validate_telnyx_signature(body, {
         'Telnyx-Signature-Ed25519': signature_b64,

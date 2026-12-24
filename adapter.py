@@ -7,11 +7,18 @@ Plugin-first Hermes platform adapter that exposes Telnyx Messaging as
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
+import shutil
+import socket
+import tempfile
 import time
 from typing import Any, Dict, Iterable, Optional
+from urllib.parse import urlsplit
+
+from agent.secret_scope import UnscopedSecretError, get_secret
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
@@ -39,7 +46,14 @@ def _truthy(value: str | None) -> bool:
 
 
 def _env(name: str, default: str = "") -> str:
-    return os.getenv(name, default).strip()
+    """Read a setting through the active profile's secret scope."""
+    try:
+        value = get_secret(name, default)
+    except UnscopedSecretError:
+        # The default profile is built before any scope exists, and there the
+        # process environment is its own.
+        value = os.environ.get(name, default)
+    return str(value or default).strip()
 
 
 def _split_csv(value: str | Iterable[str] | None) -> list[str]:
@@ -113,6 +127,71 @@ _MMS_ALLOWED_CONTENT_TYPES = frozenset({
     "audio/mpeg", "audio/ogg", "audio/amr",
     "application/pdf",
 })
+_MMS_EXTENSIONS = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+    "image/webp": ".webp", "video/mp4": ".mp4", "video/3gpp": ".3gp",
+    "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "audio/amr": ".amr",
+    "application/pdf": ".pdf",
+}
+# Hosts Telnyx serves inbound MMS media from. media.telnyx.com is the host in the
+# Telnyx docs; the S3 bucket is what a real inbound MMS carried (2026-12).
+# TELNYX_SMS_MEDIA_HOSTS adds more.
+_MMS_MEDIA_HOSTS = frozenset({
+    "media.telnyx.com",
+    "tlnx-mms-media.s3.us-east-1.amazonaws.com",
+})
+# Turn cleanup removes downloaded media. This age limit catches files whose turn
+# never reported back, for example a sender the gateway refused.
+_MMS_STALE_SECONDS = 3600
+
+
+def _is_public_address(value: str) -> bool:
+    address = ipaddress.ip_address(value.split("%")[0])
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_global and not address.is_multicast
+
+
+def _is_allowed_media_url(url: str, hosts: frozenset[str]) -> bool:
+    """True for an https URL on an allowed Telnyx media host."""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or port not in (None, 443) or host not in hosts:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        return _is_public_address(host)
+    except ValueError:  # a name, not an address: checked again when it resolves
+        return True
+
+
+def _new_media_session():
+    """An HTTP session that refuses to connect to non-public addresses."""
+    import aiohttp
+    from aiohttp.abc import AbstractResolver
+    from aiohttp.resolver import DefaultResolver
+
+    class PublicOnlyResolver(AbstractResolver):
+        def __init__(self):
+            self._inner = DefaultResolver()
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            records = await self._inner.resolve(host, port, family)
+            if not all(_is_public_address(record["host"]) for record in records):
+                raise OSError(f"{host} resolves to a non-public address")
+            return records
+
+        async def close(self):
+            await self._inner.close()
+
+    return aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(resolver=PublicOnlyResolver()),
+        timeout=aiohttp.ClientTimeout(total=_MMS_DOWNLOAD_TIMEOUT),
+    )
 
 
 def check_requirements() -> bool:
@@ -179,7 +258,11 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
             self._webhook_port = DEFAULT_WEBHOOK_PORT
         self._webhook_path = _env("TELNYX_SMS_WEBHOOK_PATH") or str(extra.get("webhook_path", DEFAULT_WEBHOOK_PATH))
         self._public_key = _env("TELNYX_PUBLIC_KEY") or str(extra.get("public_key", "")).strip()
-        self._require_signature = _truthy(_env("TELNYX_SMS_REQUIRE_SIGNATURE") or str(extra.get("require_signature", "")))
+        self._insecure_no_signature = _truthy(_env("TELNYX_SMS_INSECURE_NO_SIGNATURE"))
+        self._media_hosts = _MMS_MEDIA_HOSTS | {
+            host.lower() for host in _split_csv(_env("TELNYX_SMS_MEDIA_HOSTS"))
+        }
+        self._media_dir: Optional[str] = None
         self._runner = None
         self._http_session: Optional["aiohttp.ClientSession"] = None
 
@@ -197,13 +280,17 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
             logger.error(msg)
             self._set_fatal_error("telnyx_sms_missing_from_number", msg, retryable=False)
             return False
-        if self._require_signature and not self._public_key:
-            msg = "[telnyx_sms] TELNYX_SMS_REQUIRE_SIGNATURE=true but TELNYX_PUBLIC_KEY is not set"
+        if not self._public_key and not self._insecure_no_signature:
+            msg = (
+                "[telnyx_sms] Refusing to start: TELNYX_PUBLIC_KEY is required to verify "
+                "webhook signatures. For local development only, set "
+                "TELNYX_SMS_INSECURE_NO_SIGNATURE=true"
+            )
             logger.error(msg)
             self._set_fatal_error("telnyx_sms_missing_public_key", msg, retryable=False)
             return False
 
-        if self._public_key or self._require_signature:
+        if self._public_key:
             try:
                 from nacl.signing import VerifyKey  # noqa: F401
             except ImportError:
@@ -214,6 +301,12 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
                 logger.error(msg)
                 self._set_fatal_error("telnyx_sms_missing_pynacl", msg, retryable=False)
                 return False
+        else:
+            logger.warning(
+                "[telnyx_sms] TELNYX_SMS_INSECURE_NO_SIGNATURE=true: webhook signatures are NOT "
+                "checked. Anyone who can reach port %d can inject messages. Development only.",
+                self._webhook_port,
+            )
 
         app = web.Application(client_max_size=WEBHOOK_BODY_MAX_BYTES)
         app.router.add_post(self._webhook_path, self._handle_webhook)
@@ -241,6 +334,9 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+        if self._media_dir:
+            shutil.rmtree(self._media_dir, ignore_errors=True)
+            self._media_dir = None
         self._mark_disconnected()
         logger.info("[telnyx_sms] disconnected")
 
@@ -342,14 +438,14 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
         return str(body)
 
     def _validate_telnyx_signature(self, body: bytes, headers: Dict[str, str]) -> bool:
-        """Validate Telnyx Ed25519 webhook signature when PyNaCl is available.
+        """Validate the Telnyx Ed25519 webhook signature.
 
         Telnyx signs ``timestamp + '|' + raw_body`` with the account public key.
-        Validation is optional by default so local development can work without
-        PyNaCl; set ``TELNYX_SMS_REQUIRE_SIGNATURE=true`` in production.
+        Without a public key every webhook is refused, unless the development
+        escape TELNYX_SMS_INSECURE_NO_SIGNATURE is set.
         """
         if not self._public_key:
-            return not self._require_signature
+            return self._insecure_no_signature
 
         signature = headers.get("Telnyx-Signature-Ed25519") or headers.get("telnyx-signature-ed25519") or ""
         timestamp = headers.get("Telnyx-Timestamp") or headers.get("telnyx-timestamp") or ""
@@ -391,10 +487,9 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
         from aiohttp import web
 
         raw = await request.read()
-        if self._public_key or self._require_signature:
-            if not self._validate_telnyx_signature(raw, dict(request.headers)):
-                logger.warning("[telnyx_sms] rejected webhook: invalid Telnyx signature")
-                return web.json_response({"ok": False}, status=403)
+        if not self._validate_telnyx_signature(raw, dict(request.headers)):
+            logger.warning("[telnyx_sms] rejected webhook: invalid Telnyx signature")
+            return web.json_response({"ok": False}, status=403)
 
         try:
             payload = await request.json()
@@ -476,54 +571,77 @@ class TelnyxSmsAdapter(BasePlatformAdapter):
             await self.handle_message(event)
         except Exception:
             logger.exception("[telnyx_sms] unhandled error in handle_message for %s", event.message_id)
+            self._delete_media(event.media_urls)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome) -> None:
+        """Delete this turn's downloaded media once the agent is done with it."""
+        self._delete_media(getattr(event, "media_urls", None))
+        await super().on_processing_complete(event, outcome)
+
+    def _delete_media(self, paths: Optional[Iterable[str]]) -> None:
+        """Remove files this adapter downloaded. Other paths are left alone."""
+        for path in paths or []:
+            if self._media_dir and os.path.dirname(path) == self._media_dir:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+    def _prepare_media_dir(self) -> str:
+        """Return the private download directory, dropping stale files."""
+        if not self._media_dir or not os.path.isdir(self._media_dir):
+            self._media_dir = tempfile.mkdtemp(prefix="telnyx_mms_")
+        cutoff = time.time() - _MMS_STALE_SECONDS
+        with os.scandir(self._media_dir) as entries:
+            for entry in entries:
+                if entry.stat().st_mtime < cutoff:
+                    os.unlink(entry.path)
+        return self._media_dir
 
     async def _download_inbound_media(self, urls: list[str]) -> list[str]:
-        """Download remote MMS media to local temp files with size/type checks.
+        """Download MMS media from Telnyx hosts to local temp files.
 
         Returns a list of local file paths.  Skips URLs that fail validation.
         """
-        import tempfile
-        import aiohttp as _aiohttp
-
-        if not urls:
+        allowed: list[str] = []
+        for url in urls:
+            if _is_allowed_media_url(url, self._media_hosts):
+                allowed.append(url)
+            else:
+                logger.warning("[telnyx_sms] refused media URL outside Telnyx hosts: %s", url[:120])
+        if not allowed:
             return []
 
+        media_dir = self._prepare_media_dir()
         local_paths: list[str] = []
-        session = self._http_session or _aiohttp.ClientSession(
-            timeout=_aiohttp.ClientTimeout(total=_MMS_DOWNLOAD_TIMEOUT)
-        )
-        own_session = session is not self._http_session
-        try:
-            for url in urls:
+        async with _new_media_session() as session:
+            for url in allowed:
                 try:
-                    async with session.get(url) as resp:
+                    # No redirects: a redirect would leave the allowed hosts.
+                    async with session.get(url, allow_redirects=False) as resp:
                         if resp.status != 200:
                             logger.warning("[telnyx_sms] MMS download %s returned %d", url[:120], resp.status)
                             continue
-                        content_type = (resp.content_type or "").split(";")[0].strip().lower()
-                        if content_type and content_type not in _MMS_ALLOWED_CONTENT_TYPES:
-                            logger.warning("[telnyx_sms] MMS download %s disallowed content-type: %s", url[:120], content_type)
+                        content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                        if content_type not in _MMS_ALLOWED_CONTENT_TYPES:
+                            logger.warning("[telnyx_sms] MMS download %s disallowed content-type: %r", url[:120], content_type)
                             continue
-                        ext_map = {
-                            "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
-                            "image/webp": ".webp", "video/mp4": ".mp4", "video/3gpp": ".3gp",
-                            "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "audio/amr": ".amr",
-                            "application/pdf": ".pdf",
-                        }
-                        ext = ext_map.get(content_type, ".bin")
-                        data = await resp.content.read(_MMS_DOWNLOAD_MAX_BYTES + 1)
+                        data = bytearray()
+                        async for chunk in resp.content.iter_chunked(65536):
+                            data.extend(chunk)
+                            if len(data) > _MMS_DOWNLOAD_MAX_BYTES:
+                                break
                         if len(data) > _MMS_DOWNLOAD_MAX_BYTES:
                             logger.warning("[telnyx_sms] MMS download %s exceeds %d bytes, skipping", url[:120], _MMS_DOWNLOAD_MAX_BYTES)
                             continue
-                        tmp = tempfile.NamedTemporaryFile(prefix="telnyx_mms_", suffix=ext, delete=False)
+                        tmp = tempfile.NamedTemporaryFile(
+                            dir=media_dir, suffix=_MMS_EXTENSIONS[content_type], delete=False
+                        )
                         tmp.write(data)
                         tmp.close()
                         local_paths.append(tmp.name)
                 except Exception as exc:
                     logger.warning("[telnyx_sms] MMS download failed for %s: %s", url[:120], exc)
-        finally:
-            if own_session:
-                await session.close()
         return local_paths
 
 
@@ -554,8 +672,8 @@ def register(ctx) -> None:
         check_fn=check_requirements,
         validate_config=validate_config,
         is_connected=is_connected,
-        required_env=["TELNYX_API_KEY", "TELNYX_SMS_FROM_NUMBER"],
-        install_hint="pip install aiohttp pynacl (PyNaCl only required for signature validation)",
+        required_env=["TELNYX_API_KEY", "TELNYX_SMS_FROM_NUMBER", "TELNYX_PUBLIC_KEY"],
+        install_hint="pip install aiohttp pynacl",
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="TELNYX_SMS_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send,

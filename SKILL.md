@@ -13,8 +13,8 @@ Use Telnyx Messaging as a first-class Hermes platform adapter.
 ## Install into Hermes
 
 ```bash
-mkdir -p ~/.hermes/plugins/telnyx_sms
-cp __init__.py adapter.py plugin.yaml ~/.hermes/plugins/telnyx_sms/
+mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins/telnyx_sms"
+cp __init__.py adapter.py plugin.yaml "${HERMES_HOME:-$HOME/.hermes}/plugins/telnyx_sms/"
 hermes plugins list
 hermes plugins enable telnyx-sms-platform  # or telnyx_sms depending on CLI key
 ```
@@ -23,19 +23,15 @@ Restart the Hermes gateway after enabling the plugin.
 
 ## Configuration
 
-Required:
+Set the credentials with `hermes config set` (or run `hermes setup`). The adapter
+will not start without the webhook public key.
 
 ```bash
-export TELNYX_API_KEY="KEY..."
-export TELNYX_SMS_FROM_NUMBER="+15551234567"
-```
-
-Recommended production hardening:
-
-```bash
-export TELNYX_PUBLIC_KEY="<Telnyx webhook signing public key>"
-export TELNYX_SMS_REQUIRE_SIGNATURE=true
-export TELNYX_SMS_ALLOWED_USERS="+15551230001,+15551230002"
+hermes config set TELNYX_API_KEY "KEY..."
+hermes config set TELNYX_SMS_FROM_NUMBER "+15551234567"
+hermes config set TELNYX_PUBLIC_KEY "<base64 public key from GET /v2/public_key>"
+hermes config set TELNYX_SMS_ALLOWED_USERS "+15551230001,+15551230002"
+hermes config set gateway.platforms.telnyx_sms.enabled true
 ```
 
 Optional:

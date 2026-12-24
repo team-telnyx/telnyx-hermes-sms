@@ -51,20 +51,11 @@ python -m pytest tests/test_telnyx_sms_static.py tests/test_telnyx_sms_runtime.p
 
 ### User plugin install
 
-Copy this repository's plugin files into a Hermes plugin directory:
+Copy this repository's plugin files into the plugin directory of your Hermes home:
 
 ```bash
-mkdir -p ~/.hermes/plugins/telnyx_sms
-cp __init__.py adapter.py plugin.yaml ~/.hermes/plugins/telnyx_sms/
-```
-
-Expected plugin tree:
-
-```text
-~/.hermes/plugins/telnyx_sms/
-  plugin.yaml
-  __init__.py
-  adapter.py
+mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins/telnyx_sms"
+cp __init__.py adapter.py plugin.yaml "${HERMES_HOME:-$HOME/.hermes}/plugins/telnyx_sms/"
 ```
 
 Enable the plugin in Hermes. Depending on the Hermes CLI version, use the
@@ -76,20 +67,14 @@ hermes plugins list
 hermes plugins enable telnyx-sms-platform  # or: hermes plugins enable telnyx_sms
 ```
 
-Then configure credentials and enable the platform:
+Then set the credentials and enable the platform. `hermes setup` also works.
 
 ```bash
-# Append Telnyx vars to your existing Hermes .env (do NOT overwrite):
-cat .env.example >> ~/.hermes/.env
-# Then edit ~/.hermes/.env — remove duplicates, fill in your Telnyx values.
-```
-
-```yaml
-# ~/.hermes/config.yaml
-gateway:
-  platforms:
-    telnyx_sms:
-      enabled: true
+hermes config set TELNYX_API_KEY "KEY..."
+hermes config set TELNYX_SMS_FROM_NUMBER "+15551234567"
+hermes config set TELNYX_PUBLIC_KEY "<base64 public key from GET /v2/public_key>"
+hermes config set TELNYX_SMS_ALLOWED_USERS "+15551230001,+15551230002"
+hermes config set gateway.platforms.telnyx_sms.enabled true
 ```
 
 Restart the Hermes gateway after installing/enabling the plugin so the platform
@@ -131,7 +116,7 @@ No core Hermes code changes are required. Hermes' platform registry handles:
 | Optional profile | `TELNYX_MESSAGING_PROFILE_ID` |
 | Message limit | 1600 chars per chunk |
 | MMS outbound | Public `media_urls` only (no local file upload) |
-| MMS inbound | Media auto-downloaded to local temp files (5 MB / file limit) |
+| MMS inbound | Downloaded from Telnyx media hosts over https (5 MB / file limit), deleted after the turn |
 
 ## Environment variables
 
@@ -152,12 +137,11 @@ export TELNYX_SMS_ALLOWED_USERS="+15551230001,+15551230002"
 export TELNYX_SMS_ALLOW_ALL_USERS=true
 ```
 
-Recommended production hardening:
+Required to start: the webhook public key.
 
 ```bash
-# Get your public key: https://portal.telnyx.com → Account Settings → Public Key
-export TELNYX_PUBLIC_KEY="<base64 Ed25519 public key from GET /v2/public_key>"
-export TELNYX_SMS_REQUIRE_SIGNATURE=true
+# https://portal.telnyx.com → Account Settings → Public Key, or GET /v2/public_key
+export TELNYX_PUBLIC_KEY="<base64 Ed25519 public key>"
 ```
 
 Optional:
@@ -170,6 +154,8 @@ export TELNYX_SMS_WEBHOOK_PORT=8087           # default: 8087
 export TELNYX_SMS_WEBHOOK_PATH="/webhooks/telnyx/sms"
 export TELNYX_SMS_HOME_CHANNEL="+15551230001" # cron/default delivery
 export TELNYX_SMS_SIGNATURE_TOLERANCE=300      # seconds; 0 disables freshness check
+export TELNYX_SMS_MEDIA_HOSTS=""              # extra inbound media hostnames
+export TELNYX_SMS_INSECURE_NO_SIGNATURE=false  # true: local development only
 ```
 
 ## Hermes configuration
@@ -208,10 +194,15 @@ message lifecycle webhooks so delivery receipts do not trigger agent replies.
 
 - Use `TELNYX_SMS_ALLOWED_USERS` in production unless every sender should be
   allowed.
-- Use `TELNYX_PUBLIC_KEY` + `TELNYX_SMS_REQUIRE_SIGNATURE=true` in production.
-- If `TELNYX_PUBLIC_KEY` is set, incoming webhooks are signature-checked. If
-  `TELNYX_SMS_REQUIRE_SIGNATURE=true`, invalid/missing signatures are rejected.
-- PyNaCl is only required when signature validation is enabled.
+- The adapter refuses to start without `TELNYX_PUBLIC_KEY`, and rejects webhooks
+  with a missing, stale or invalid signature. PyNaCl is a required dependency.
+- `TELNYX_SMS_INSECURE_NO_SIGNATURE=true` accepts unsigned webhooks when no key
+  is set. Anyone who can reach the listener can then drive the agent, so use it
+  for local development only.
+- Inbound media is fetched only over https from `media.telnyx.com`,
+  `tlnx-mms-media.s3.us-east-1.amazonaws.com` and any host listed in
+  `TELNYX_SMS_MEDIA_HOSTS`, without redirects, and never from a private,
+  loopback or link-local address.
 - Phone numbers are redacted in logs where Hermes' helpers support it.
 
 ## Running tests
